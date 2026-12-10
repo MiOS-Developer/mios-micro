@@ -10,9 +10,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
+from collections import Counter
 from pathlib import Path
+
+# Fixed shuffle seed used when neither --seed nor SOURCE_DATE_EPOCH is given, so the
+# JSONL (and the ModelPack dataset layer digest built from it) is byte-reproducible.
+DEFAULT_SEED = 0
 
 # Pillar System Prompts
 SYS_PROMPT_CLI = (
@@ -122,10 +128,22 @@ def make_turn(system: str, user: str, assistant: str | dict) -> dict:
     }
 
 
-def generate_micro_dataset(count: int = 100) -> list[dict]:
-    """Assemble balanced dataset conforming to the 35/25/25/15 ratio."""
+def resolve_seed(seed: int | None = None) -> int:
+    """Return the explicit seed, else SOURCE_DATE_EPOCH, else DEFAULT_SEED."""
+    if seed is not None:
+        return seed
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    return int(epoch) if epoch else DEFAULT_SEED
+
+
+def generate_micro_dataset(count: int = 100, seed: int | None = None) -> list[dict]:
+    """Assemble balanced dataset conforming to the 35/25/25/15 ratio.
+
+    The shuffle uses a private random.Random seeded by resolve_seed(seed), so the
+    same (count, seed) always yields the same sample order.
+    """
     samples = []
-    
+
     n_cli = int(count * 0.35)
     n_log = int(count * 0.25)
     n_route = int(count * 0.25)
@@ -157,19 +175,47 @@ def generate_micro_dataset(count: int = 100) -> list[dict]:
             ]
         })
 
-    random.shuffle(samples)
+    random.Random(resolve_seed(seed)).shuffle(samples)
     return samples
 
 
-def main() -> int:
+PILLAR_LABELS = (
+    (SYS_PROMPT_CLI, "CLI Synthesis"),
+    (SYS_PROMPT_LOG, "Log Triage"),
+    (SYS_PROMPT_ROUTER, "Intent Route"),
+    (SYS_PROMPT_TOOLS, "Tool Calling"),
+)
+
+
+def pillar_counts(samples: list[dict]) -> dict[str, int]:
+    """Count generated samples per pillar, keyed by label, from each sample's system prompt."""
+    by_prompt = Counter(s["messages"][0]["content"] for s in samples)
+    return {label: by_prompt.get(prompt, 0) for prompt, label in PILLAR_LABELS}
+
+
+def format_stats(samples: list[dict]) -> list[str]:
+    """Render measured per-pillar counts and percentages of the generated samples."""
+    total = len(samples)
+    lines = []
+    for label, n in pillar_counts(samples).items():
+        pct = (100.0 * n / total) if total else 0.0
+        lines.append(f"  - {label + ':':<15}{n:>6} ({pct:5.1f}%)")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MiOS-Micro 4-Pillar Dataset Generator")
     parser.add_argument("--count", type=int, default=200, help="Total number of examples")
     parser.add_argument("--out", type=str, default="mios-micro-sft.jsonl", help="Output JSONL path")
     parser.add_argument("--stats", action="store_true", help="Print dataset pillar distribution")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help=f"Shuffle seed (default: $SOURCE_DATE_EPOCH, else {DEFAULT_SEED})",
+    )
+    args = parser.parse_args(argv)
 
-    samples = generate_micro_dataset(args.count)
-    
+    samples = generate_micro_dataset(args.count, seed=args.seed)
+
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -177,10 +223,8 @@ def main() -> int:
 
     print(f"[mios-micro-dataset] Generated {len(samples)} examples -> {out_path}")
     if args.stats:
-        print("  - CLI Synthesis: ~35%")
-        print("  - Log Triage:    ~25%")
-        print("  - Intent Route:  ~25%")
-        print("  - Tool Calling:  ~15%")
+        for line in format_stats(samples):
+            print(line)
 
     return 0
 
